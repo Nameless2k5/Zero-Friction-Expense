@@ -1,0 +1,47 @@
+{
+  "name": "Sổ Chi Tiêu 3 Giây",
+  "short_name": "Chi Tiêu 3s",
+  "description": "Ghi chi tiêu siêu nhanh trong 3 giây, lưu offline 100%, biểu đồ tròn theo tháng và cảnh báo ngân sách mỗi ngày.",
+  "lang": "vi",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#0f766e",
+  "background_color": "#f8fafc",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Ghi chi tiêu nhanh",
+      "short_name": "Ghi nhanh",
+      "description": "Mở ngay ô nhập siêu tốc",
+      "url": "/?focus=quick",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
+}
