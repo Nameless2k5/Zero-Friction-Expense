@@ -59,6 +59,39 @@ export function shiftMonthKey(monthKey: string, delta: number): string {
   return getLocalMonthKey(d);
 }
 
+export function parseDateKey(dateKey: string): Date {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  return new Date(y || new Date().getFullYear(), (m || 1) - 1, d || 1);
+}
+
+export function shiftDateKey(dateKey: string, deltaDays: number): string {
+  const d = parseDateKey(dateKey);
+  d.setDate(d.getDate() + deltaDays);
+  return getLocalDateKey(d);
+}
+
+export function getWeekBounds(dateKey: string): { startKey: string; endKey: string } {
+  const d = parseDateKey(dateKey);
+  // ISO / Vietnam week starts on Monday (0 = Mon ... 6 = Sun)
+  const mondayOffset = (d.getDay() + 6) % 7;
+  const start = new Date(d.getFullYear(), d.getMonth(), d.getDate() - mondayOffset);
+  const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6);
+  return {
+    startKey: getLocalDateKey(start),
+    endKey: getLocalDateKey(end),
+  };
+}
+
+export function formatShortDate(dateKey: string): string {
+  const [, m, d] = dateKey.split('-').map(Number);
+  return `${pad2(d || 1)}/${pad2(m || 1)}`;
+}
+
+export function formatFullDate(dateKey: string): string {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  return `${pad2(d || 1)}/${pad2(m || 1)}/${y || ''}`;
+}
+
 export function formatMonthLabel(monthKey: string): string {
   const { year, month } = parseMonthKey(monthKey);
   return `Tháng ${month}/${year}`;

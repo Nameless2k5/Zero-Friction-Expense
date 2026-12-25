@@ -1,13 +1,38 @@
 import { getCategory } from './categories.ts';
-import type { AppData, CategoryId, Expense, ThemeMode } from './types.ts';
+import type {
+  AppData,
+  CategoryId,
+  DeletedExpenseTombstone,
+  Expense,
+  SyncMeta,
+  ThemeMode,
+} from './types.ts';
 
 const LS_KEY = 'so-chi-tieu-3s:v1';
 const DB_NAME = 'so-chi-tieu-3s-db';
 const DB_VERSION = 1;
 const STORE_NAME = 'kv';
 const DB_RECORD_KEY = 'appData';
+const DB_SYNC_KEY = 'syncKey';
 
 export const DEFAULT_MONTHLY_BUDGET = 5_000_000;
+
+export function createEmptySyncMeta(): SyncMeta {
+  return {
+    settingsUpdatedAt: 0,
+    budgetUpdatedAt: {},
+    keywordUpdatedAt: {},
+    deletedExpenses: {},
+    lastSyncedAt: null,
+  };
+}
+
+export function ensureSyncMeta(data: AppData): SyncMeta {
+  if (!data.syncMeta) {
+    data.syncMeta = createEmptySyncMeta();
+  }
+  return data.syncMeta;
+}
 
 export function createDefaultData(): AppData {
   return {
@@ -17,6 +42,7 @@ export function createDefaultData(): AppData {
     monthlyBudgets: {},
     customKeywords: {},
     theme: 'system',
+    syncMeta: createEmptySyncMeta(),
   };
 }
 
@@ -24,26 +50,34 @@ function isValidTheme(value: unknown): value is ThemeMode {
   return value === 'system' || value === 'light' || value === 'dark';
 }
 
+function sanitizeTimestamp(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : fallback;
+}
+
 function sanitizeExpense(item: unknown): Expense | null {
   if (!item || typeof item !== 'object') return null;
   const e = item as Record<string, unknown>;
   const id = typeof e.id === 'string' && e.id ? e.id : '';
-  const amount = typeof e.amount === 'number' && Number.isFinite(e.amount) && e.amount > 0
-    ? Math.round(e.amount)
-    : 0;
-  const dateKey = typeof e.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(e.dateKey)
-    ? e.dateKey
-    : '';
-  const monthKey = typeof e.monthKey === 'string' && /^\d{4}-\d{2}$/.test(e.monthKey)
-    ? e.monthKey
-    : dateKey
-      ? dateKey.slice(0, 7)
-      : '';
+  const amount =
+    typeof e.amount === 'number' && Number.isFinite(e.amount) && e.amount > 0
+      ? Math.round(e.amount)
+      : 0;
+  const dateKey =
+    typeof e.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(e.dateKey) ? e.dateKey : '';
+  const monthKey =
+    typeof e.monthKey === 'string' && /^\d{4}-\d{2}$/.test(e.monthKey)
+      ? e.monthKey
+      : dateKey
+        ? dateKey.slice(0, 7)
+        : '';
   if (!id || !amount || !dateKey || !monthKey) return null;
 
-  const categoryId = typeof e.categoryId === 'string'
-    ? (getCategory(e.categoryId as CategoryId).id)
-    : 'other';
+  const categoryId =
+    typeof e.categoryId === 'string' ? getCategory(e.categoryId as CategoryId).id : 'other';
+  const createdAt = sanitizeTimestamp(e.createdAt, Date.now());
+  const updatedAt = sanitizeTimestamp(e.updatedAt, createdAt);
 
   return {
     id,
@@ -53,9 +87,72 @@ function sanitizeExpense(item: unknown): Expense | null {
     rawInput: typeof e.rawInput === 'string' ? e.rawInput : '',
     dateKey,
     monthKey,
-    createdAt: typeof e.createdAt === 'number' && Number.isFinite(e.createdAt)
-      ? e.createdAt
-      : Date.now(),
+    createdAt,
+    updatedAt,
+  };
+}
+
+function sanitizeTombstone(item: unknown): DeletedExpenseTombstone | null {
+  const base = sanitizeExpense(item);
+  if (!base) return null;
+  const e = item as Record<string, unknown>;
+  const deletedAt = sanitizeTimestamp(e.deletedAt, 0);
+  if (!deletedAt) return null;
+  const updatedAt = sanitizeTimestamp(e.updatedAt, deletedAt);
+  return {
+    id: base.id,
+    amount: base.amount,
+    categoryId: base.categoryId,
+    note: base.note,
+    rawInput: base.rawInput,
+    dateKey: base.dateKey,
+    monthKey: base.monthKey,
+    createdAt: base.createdAt,
+    updatedAt: Math.max(updatedAt, deletedAt),
+    deletedAt,
+  };
+}
+
+function sanitizeSyncMeta(raw: unknown): SyncMeta {
+  const empty = createEmptySyncMeta();
+  if (!raw || typeof raw !== 'object') return empty;
+  const obj = raw as Record<string, unknown>;
+
+  const budgetUpdatedAt: Record<string, number> = {};
+  if (obj.budgetUpdatedAt && typeof obj.budgetUpdatedAt === 'object') {
+    for (const [k, v] of Object.entries(obj.budgetUpdatedAt as Record<string, unknown>)) {
+      if (/^\d{4}-\d{2}$/.test(k)) {
+        budgetUpdatedAt[k] = sanitizeTimestamp(v, 0);
+      }
+    }
+  }
+
+  const keywordUpdatedAt: Record<string, number> = {};
+  if (obj.keywordUpdatedAt && typeof obj.keywordUpdatedAt === 'object') {
+    for (const [k, v] of Object.entries(obj.keywordUpdatedAt as Record<string, unknown>)) {
+      if (k.trim()) {
+        keywordUpdatedAt[k] = sanitizeTimestamp(v, 0);
+      }
+    }
+  }
+
+  const deletedExpenses: Record<string, DeletedExpenseTombstone> = {};
+  if (obj.deletedExpenses && typeof obj.deletedExpenses === 'object') {
+    for (const [id, entry] of Object.entries(obj.deletedExpenses as Record<string, unknown>)) {
+      const clean = sanitizeTombstone(entry);
+      if (clean) deletedExpenses[id] = clean;
+    }
+  }
+
+  return {
+    settingsUpdatedAt: sanitizeTimestamp(obj.settingsUpdatedAt, 0),
+    budgetUpdatedAt,
+    keywordUpdatedAt,
+    deletedExpenses,
+    lastSyncedAt:
+      typeof obj.lastSyncedAt === 'number' && Number.isFinite(obj.lastSyncedAt)
+        ? Math.round(obj.lastSyncedAt)
+        : null,
   };
 }
 
@@ -99,6 +196,7 @@ export function sanitizeAppData(raw: unknown): AppData {
     monthlyBudgets,
     customKeywords,
     theme: isValidTheme(obj.theme) ? obj.theme : 'system',
+    syncMeta: sanitizeSyncMeta(obj.syncMeta),
   };
 }
 
@@ -128,17 +226,15 @@ function openDatabase(): Promise<IDBDatabase> {
 
 let pendingWrite: Promise<void> = Promise.resolve();
 
-function writeToIndexedDB(data: AppData): void {
+function writeIdbKey(key: string, value: unknown): void {
   if (typeof window === 'undefined' || !('indexedDB' in window)) return;
-  const snapshot: AppData = structuredClone
-    ? structuredClone(data)
-    : JSON.parse(JSON.stringify(data));
+  const snapshot = structuredClone ? structuredClone(value) : JSON.parse(JSON.stringify(value));
   pendingWrite = pendingWrite
     .then(async () => {
       const db = await openDatabase();
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).put(snapshot, DB_RECORD_KEY);
+        tx.objectStore(STORE_NAME).put(snapshot, key);
         tx.oncomplete = () => {
           db.close();
           resolve();
@@ -154,13 +250,13 @@ function writeToIndexedDB(data: AppData): void {
     });
 }
 
-export async function hydrateFromIndexedDB(): Promise<AppData | null> {
+async function readIdbKey(key: string): Promise<unknown> {
   if (typeof window === 'undefined' || !('indexedDB' in window)) return null;
   try {
     const db = await openDatabase();
-    const record = await new Promise<unknown>((resolve, reject) => {
+    return await new Promise<unknown>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(DB_RECORD_KEY);
+      const req = tx.objectStore(STORE_NAME).get(key);
       req.onsuccess = () => {
         db.close();
         resolve(req.result);
@@ -170,11 +266,24 @@ export async function hydrateFromIndexedDB(): Promise<AppData | null> {
         reject(req.error);
       };
     });
-    if (!record) return null;
-    return sanitizeAppData(record);
   } catch {
     return null;
   }
+}
+
+export async function hydrateFromIndexedDB(): Promise<AppData | null> {
+  const record = await readIdbKey(DB_RECORD_KEY);
+  if (!record) return null;
+  return sanitizeAppData(record);
+}
+
+export function saveSyncKeyToIndexedDB(syncKey: string): void {
+  writeIdbKey(DB_SYNC_KEY, syncKey);
+}
+
+export async function readSyncKeyFromIndexedDB(): Promise<string | null> {
+  const val = await readIdbKey(DB_SYNC_KEY);
+  return typeof val === 'string' && val.trim().length >= 6 ? val.trim() : null;
 }
 
 export function saveData(data: AppData): void {
@@ -183,7 +292,7 @@ export function saveData(data: AppData): void {
   } catch {
     // Ignore quota errors gracefully; still persist to IndexedDB
   }
-  writeToIndexedDB(data);
+  writeIdbKey(DB_RECORD_KEY, data);
 }
 
 export function getBudgetForMonth(data: AppData, monthKey: string): number {
@@ -209,7 +318,20 @@ export function importBackupJson(raw: string): AppData {
   }
   const obj = parsed as Record<string, unknown>;
   const payload = obj.data && typeof obj.data === 'object' ? obj.data : parsed;
-  return sanitizeAppData(payload);
+  const imported = sanitizeAppData(payload);
+  const now = Date.now();
+  const meta = ensureSyncMeta(imported);
+  meta.settingsUpdatedAt = now;
+  for (const exp of imported.expenses) {
+    exp.updatedAt = Math.max(exp.updatedAt ?? exp.createdAt, now);
+  }
+  for (const monthKey of Object.keys(imported.monthlyBudgets)) {
+    meta.budgetUpdatedAt[monthKey] = now;
+  }
+  for (const kw of Object.keys(imported.customKeywords)) {
+    meta.keywordUpdatedAt[kw] = now;
+  }
+  return imported;
 }
 
 function escapeCsvCell(value: string): string {
@@ -228,14 +350,7 @@ export function exportMonthCsv(expenses: Expense[], monthKey: string): string {
       const cat = getCategory(e.categoryId);
       const dt = new Date(e.createdAt);
       const time = `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
-      return [
-        e.dateKey,
-        time,
-        String(e.amount),
-        cat.name,
-        e.note,
-        e.rawInput,
-      ]
+      return [e.dateKey, time, String(e.amount), cat.name, e.note, e.rawInput]
         .map(escapeCsvCell)
         .join(',');
     });

@@ -46,6 +46,8 @@ export interface DonutChartOptions {
   expenses: Expense[];
   activeCategoryId: CategoryId | null;
   onSelectCategory: (categoryId: CategoryId | null) => void;
+  totalLabel?: string;
+  emptyMessage?: string;
 }
 
 function escapeHtml(value: string): string {
@@ -58,7 +60,13 @@ function escapeHtml(value: string): string {
 
 export function renderDonutChart(
   container: HTMLElement,
-  { expenses, activeCategoryId, onSelectCategory }: DonutChartOptions
+  {
+    expenses,
+    activeCategoryId,
+    onSelectCategory,
+    totalLabel = 'Tổng chi tháng',
+    emptyMessage = 'Chưa có khoản chi nào trong tháng này.',
+  }: DonutChartOptions
 ): void {
   const slices = computeCategorySlices(expenses);
   const grandTotal = slices.reduce((sum, s) => sum + s.total, 0);
@@ -69,7 +77,7 @@ export function renderDonutChart(
         <div class="donut-empty-ring" aria-hidden="true">
           <span>0 ₫</span>
         </div>
-        <p class="donut-empty-text">Chưa có khoản chi nào trong tháng này.<br/>Gõ <strong>45k cf</strong> ở trên để xem biểu đồ ngay.</p>
+        <p class="donut-empty-text">${escapeHtml(emptyMessage)}<br/>Gõ <strong>45k cf</strong> ở trên để xem biểu đồ ngay.</p>
       </div>
     `;
     return;
@@ -121,7 +129,7 @@ export function renderDonutChart(
     ? slices.find((s) => s.categoryId === activeCategoryId) ?? null
     : null;
 
-  const centerTitle = activeSlice ? `${activeSlice.icon} ${getCategory(activeSlice.categoryId).shortName}` : 'Tổng chi tháng';
+  const centerTitle = activeSlice ? `${activeSlice.icon} ${getCategory(activeSlice.categoryId).shortName}` : totalLabel;
   const centerValue = activeSlice ? formatCompactVnd(activeSlice.total) : formatCompactVnd(grandTotal);
   const centerSub = activeSlice
     ? `${activeSlice.percent.toFixed(0)}% · ${activeSlice.count} khoản`
@@ -198,7 +206,7 @@ export function renderDonutChart(
       valueEl.textContent = formatCompactVnd(activeSlice.total);
       subEl.textContent = `${activeSlice.percent.toFixed(0)}% · ${activeSlice.count} khoản`;
     } else {
-      labelEl.textContent = 'Tổng chi tháng';
+      labelEl.textContent = totalLabel;
       valueEl.textContent = formatCompactVnd(grandTotal);
       subEl.textContent = `${expenses.length} khoản chi`;
     }

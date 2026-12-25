@@ -66,6 +66,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(
@@ -108,6 +109,14 @@ self.addEventListener('fetch', (event) => {
 
 export default defineConfig({
   plugins: [offlineSwPlugin()],
+  server: {
+    proxy: {
+      '/api': {
+        target: 'https://chi-tieu-3s-api.lexi-nameless2k5.workers.dev',
+        changeOrigin: true,
+      },
+    },
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,

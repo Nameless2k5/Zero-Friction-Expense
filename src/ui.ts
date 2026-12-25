@@ -1,19 +1,33 @@
 import { calculateBudgetSummary } from './budget.ts';
 import { CATEGORIES, getCategory, normalizeVietnamese } from './categories.ts';
+import {
+  isValidSyncKey,
+  loadOrCreateSyncKeySync,
+  normalizeSyncKey,
+  persistSyncKey,
+  pullFreshWorkspace,
+  recoverSyncKeyFromIndexedDB,
+  resetCloudWorkspace,
+  syncWithCloud,
+} from './cloudSync.ts';
 import { renderDonutChart } from './donutChart.ts';
 import {
   formatCompactVnd,
   formatDayHeader,
   formatMonthLabel,
+  formatShortDate,
   formatTime,
   formatVnd,
   getLocalDateKey,
   getLocalMonthKey,
+  shiftDateKey,
   shiftMonthKey,
 } from './format.ts';
 import { extractLearningKey, parseAmountToken, parseExpenseInput } from './parser.ts';
+import { filterExpensesByPeriod, getPeriodInfo } from './period.ts';
 import {
   createDefaultData,
+  ensureSyncMeta,
   exportBackupJson,
   exportMonthCsv,
   getBudgetForMonth,
@@ -22,7 +36,14 @@ import {
   loadSync,
   saveData,
 } from './storage.ts';
-import type { AppData, CategoryId, Expense, ParsedExpense } from './types.ts';
+import type {
+  AppData,
+  CategoryId,
+  CloudSyncStatus,
+  Expense,
+  ParsedExpense,
+  ViewScope,
+} from './types.ts';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -71,7 +92,9 @@ function isIosStandaloneNeeded(): boolean {
 export class ExpenseApp {
   private root: HTMLElement;
   private data: AppData;
+  private viewScope: ViewScope = 'month';
   private selectedMonthKey: string;
+  private selectedDateKey: string;
   private activeCategoryId: CategoryId | null = null;
   private searchQuery = '';
   private quickInputValue = '';
@@ -79,6 +102,11 @@ export class ExpenseApp {
   private showQuickCategoryPicker = false;
   private deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
   private isOnline: boolean = navigator.onLine;
+  private syncKey: string;
+  private syncStatus: CloudSyncStatus;
+  private syncTimer: number | null = null;
+  private isSyncInFlight = false;
+  private pendingResync = false;
   private toastTimer: number | null = null;
   private undoAction: (() => void) | null = null;
 
@@ -90,6 +118,10 @@ export class ExpenseApp {
   private suggestionsEl!: HTMLElement;
   private monthLabelEl!: HTMLElement;
   private currentMonthBtnEl!: HTMLButtonElement;
+  private periodDateWrapEl!: HTMLElement;
+  private periodDateInputEl!: HTMLInputElement;
+  private chartTitleEl!: HTMLElement;
+  private listSubtitleEl!: HTMLElement;
   private offlineBadgeEl!: HTMLElement;
   private installBtnEl!: HTMLButtonElement;
   private themeBtnEl!: HTMLButtonElement;
@@ -104,27 +136,97 @@ export class ExpenseApp {
   constructor(root: HTMLElement) {
     this.root = root;
     this.data = loadSync();
+    this.syncKey = loadOrCreateSyncKeySync();
+    this.syncStatus = this.isOnline ? 'idle' : 'offline';
     this.selectedMonthKey = getLocalMonthKey();
+    this.selectedDateKey = getLocalDateKey();
 
     this.applyTheme();
     this.renderShell();
     this.bindEvents();
     this.updateAll();
     this.focusQuickInput();
-    this.hydrateBackup();
+    void this.hydrateAndSync();
   }
 
-  private async hydrateBackup(): Promise<void> {
-    const idbData = await hydrateFromIndexedDB();
-    if (!idbData) return;
+  private async hydrateAndSync(): Promise<void> {
+    const [idbData, idbSyncKey] = await Promise.all([
+      hydrateFromIndexedDB(),
+      recoverSyncKeyFromIndexedDB(),
+    ]);
 
-    const localCount = this.data.expenses.length;
-    const idbCount = idbData.expenses.length;
-    if (localCount === 0 && idbCount > 0) {
-      this.data = idbData;
+    if (idbSyncKey && idbSyncKey !== this.syncKey && this.data.expenses.length === 0) {
+      this.syncKey = persistSyncKey(idbSyncKey);
+    }
+
+    if (idbData) {
+      const localCount = this.data.expenses.length;
+      const idbCount = idbData.expenses.length;
+      if (localCount === 0 && idbCount > 0) {
+        this.data = idbData;
+        saveData(this.data);
+        this.applyTheme();
+        this.updateAll();
+      }
+    }
+
+    if (this.isOnline) {
+      await this.syncWithCloudNow();
+    }
+  }
+
+  private scheduleCloudSync(delayMs = 500): void {
+    if (!this.isOnline) {
+      this.syncStatus = 'offline';
+      this.renderOfflineStatus();
+      return;
+    }
+    if (this.syncTimer !== null) {
+      window.clearTimeout(this.syncTimer);
+    }
+    this.syncTimer = window.setTimeout(() => {
+      this.syncTimer = null;
+      void this.syncWithCloudNow();
+    }, delayMs);
+  }
+
+  private async syncWithCloudNow(notifyOnSuccess = false): Promise<boolean> {
+    if (!this.isOnline) {
+      this.syncStatus = 'offline';
+      this.renderOfflineStatus();
+      return false;
+    }
+
+    if (this.isSyncInFlight) {
+      this.pendingResync = true;
+      return false;
+    }
+
+    this.isSyncInFlight = true;
+    this.syncStatus = 'syncing';
+    this.renderOfflineStatus();
+
+    try {
+      const { data: merged } = await syncWithCloud(this.data, this.syncKey);
+      this.data = merged;
       saveData(this.data);
+      this.syncStatus = 'synced';
       this.applyTheme();
       this.updateAll();
+      if (notifyOnSuccess) {
+        this.showToast('Đã đồng bộ dữ liệu lên Cloudflare D1');
+      }
+      return true;
+    } catch {
+      this.syncStatus = this.isOnline ? 'error' : 'offline';
+      this.renderOfflineStatus();
+      return false;
+    } finally {
+      this.isSyncInFlight = false;
+      if (this.pendingResync) {
+        this.pendingResync = false;
+        this.scheduleCloudSync(250);
+      }
     }
   }
 
@@ -162,10 +264,10 @@ export class ExpenseApp {
             <img src="/icon.svg" alt="" class="brand-icon" width="32" height="32" />
             <div class="brand-text">
               <h1 class="brand-title">Chi Tiêu 3s</h1>
-              <span class="offline-pill" data-offline-badge>
+              <button type="button" class="offline-pill" data-offline-badge title="Xem trạng thái đồng bộ Cloudflare D1">
                 <span class="offline-dot" aria-hidden="true"></span>
-                <span data-offline-text>Offline 100%</span>
-              </span>
+                <span data-offline-text>Cloudflare D1</span>
+              </button>
             </div>
           </div>
 
@@ -178,13 +280,26 @@ export class ExpenseApp {
           </div>
         </header>
 
-        <nav class="month-nav" aria-label="Chọn tháng">
-          <button type="button" class="month-arrow" data-month-prev aria-label="Tháng trước">‹</button>
-          <div class="month-center">
-            <strong class="month-label" data-month-label></strong>
-            <button type="button" class="month-today-btn hidden" data-month-today>Về tháng này</button>
+        <nav class="period-nav" aria-label="Chọn khoảng thời gian">
+          <div class="scope-tabs" role="tablist" aria-label="Chế độ xem">
+            <button type="button" class="scope-tab" role="tab" data-scope="today" aria-selected="false">Hôm nay</button>
+            <button type="button" class="scope-tab" role="tab" data-scope="week" aria-selected="false">Tuần này</button>
+            <button type="button" class="scope-tab is-active" role="tab" data-scope="month" aria-selected="true">Tháng này</button>
+            <button type="button" class="scope-tab" role="tab" data-scope="day" aria-selected="false">📅 Chọn ngày</button>
           </div>
-          <button type="button" class="month-arrow" data-month-next aria-label="Tháng sau">›</button>
+
+          <div class="month-nav-row">
+            <button type="button" class="month-arrow" data-month-prev aria-label="Kỳ trước">‹</button>
+            <div class="month-center">
+              <strong class="month-label" data-month-label></strong>
+              <label class="period-date-wrap hidden" data-period-date-wrap>
+                <span class="sr-only">Chọn ngày cụ thể</span>
+                <input type="date" class="period-date-input" data-period-date />
+              </label>
+              <button type="button" class="month-today-btn hidden" data-month-today>Về tháng này</button>
+            </div>
+            <button type="button" class="month-arrow" data-month-next aria-label="Kỳ sau">›</button>
+          </div>
         </nav>
 
         <main class="main-content">
@@ -218,9 +333,9 @@ export class ExpenseApp {
 
           <section class="card budget-card" data-budget-card aria-label="Ngân sách và cảnh báo mỗi ngày"></section>
 
-          <section class="card chart-card" aria-label="Biểu đồ tròn theo tháng">
+          <section class="card chart-card" aria-label="Biểu đồ tròn theo kỳ">
             <div class="card-header">
-              <h2 class="card-title">Cơ cấu chi tiêu tháng</h2>
+              <h2 class="card-title" data-chart-title>Cơ cấu chi tiêu tháng</h2>
               <span class="card-hint">Chạm để lọc</span>
             </div>
             <div data-donut-container></div>
@@ -228,7 +343,10 @@ export class ExpenseApp {
 
           <section class="card list-card" aria-label="Lịch sử chi tiêu">
             <div class="card-header">
-              <h2 class="card-title">Chi tiết giao dịch</h2>
+              <div class="list-title-wrap">
+                <h2 class="card-title">Chi tiết giao dịch</h2>
+                <span class="list-period-badge" data-list-subtitle></span>
+              </div>
               <div class="search-wrap hidden" data-search-wrap>
                 <input
                   type="search"
@@ -245,7 +363,7 @@ export class ExpenseApp {
         </main>
 
         <footer class="app-footer">
-          Lưu cục bộ trên thiết bị (localStorage + IndexedDB) · Không cần mạng
+          Offline-First (localStorage + IndexedDB) · Tự động lưu bền vững lên Cloudflare D1
         </footer>
       </div>
 
@@ -260,6 +378,10 @@ export class ExpenseApp {
     this.suggestionsEl = this.root.querySelector('[data-suggestions]')!;
     this.monthLabelEl = this.root.querySelector('[data-month-label]')!;
     this.currentMonthBtnEl = this.root.querySelector('[data-month-today]')!;
+    this.periodDateWrapEl = this.root.querySelector('[data-period-date-wrap]')!;
+    this.periodDateInputEl = this.root.querySelector('[data-period-date]')!;
+    this.chartTitleEl = this.root.querySelector('[data-chart-title]')!;
+    this.listSubtitleEl = this.root.querySelector('[data-list-subtitle]')!;
     this.offlineBadgeEl = this.root.querySelector('[data-offline-badge]')!;
     this.installBtnEl = this.root.querySelector('[data-install-btn]')!;
     this.themeBtnEl = this.root.querySelector('[data-theme-btn]')!;
@@ -288,20 +410,88 @@ export class ExpenseApp {
       this.renderQuickPreview();
     });
 
+    this.root.querySelectorAll<HTMLButtonElement>('[data-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextScope = btn.dataset.scope as ViewScope;
+        const todayKey = getLocalDateKey();
+        this.viewScope = nextScope;
+        if (nextScope === 'today') {
+          this.selectedDateKey = todayKey;
+          this.selectedMonthKey = todayKey.slice(0, 7);
+        } else if (nextScope === 'week') {
+          this.selectedDateKey = todayKey;
+          this.selectedMonthKey = todayKey.slice(0, 7);
+        } else if (nextScope === 'month') {
+          this.selectedMonthKey = todayKey.slice(0, 7);
+        } else if (nextScope === 'day') {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(this.selectedDateKey)) {
+            this.selectedDateKey = todayKey;
+          }
+          this.selectedMonthKey = this.selectedDateKey.slice(0, 7);
+        }
+        this.activeCategoryId = null;
+        this.updateAll();
+        if (nextScope === 'day') {
+          this.periodDateInputEl.focus();
+          if (typeof this.periodDateInputEl.showPicker === 'function') {
+            try {
+              this.periodDateInputEl.showPicker();
+            } catch {
+              // Some browsers require direct user gesture on the input itself
+            }
+          }
+        }
+      });
+    });
+
+    this.periodDateInputEl.addEventListener('change', () => {
+      const val = this.periodDateInputEl.value;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+        this.viewScope = 'day';
+        this.selectedDateKey = val;
+        this.selectedMonthKey = val.slice(0, 7);
+        this.activeCategoryId = null;
+        this.updateAll();
+      }
+    });
+
     this.root.querySelector('[data-month-prev]')!.addEventListener('click', () => {
-      this.selectedMonthKey = shiftMonthKey(this.selectedMonthKey, -1);
+      if (this.viewScope === 'month') {
+        this.selectedMonthKey = shiftMonthKey(this.selectedMonthKey, -1);
+      } else if (this.viewScope === 'week') {
+        this.selectedDateKey = shiftDateKey(this.selectedDateKey, -7);
+        this.selectedMonthKey = this.selectedDateKey.slice(0, 7);
+      } else {
+        this.viewScope = 'day';
+        this.selectedDateKey = shiftDateKey(this.selectedDateKey, -1);
+        this.selectedMonthKey = this.selectedDateKey.slice(0, 7);
+      }
       this.activeCategoryId = null;
       this.updateAll();
     });
 
     this.root.querySelector('[data-month-next]')!.addEventListener('click', () => {
-      this.selectedMonthKey = shiftMonthKey(this.selectedMonthKey, 1);
+      if (this.viewScope === 'month') {
+        this.selectedMonthKey = shiftMonthKey(this.selectedMonthKey, 1);
+      } else if (this.viewScope === 'week') {
+        this.selectedDateKey = shiftDateKey(this.selectedDateKey, 7);
+        this.selectedMonthKey = this.selectedDateKey.slice(0, 7);
+      } else {
+        this.viewScope = 'day';
+        this.selectedDateKey = shiftDateKey(this.selectedDateKey, 1);
+        this.selectedMonthKey = this.selectedDateKey.slice(0, 7);
+      }
       this.activeCategoryId = null;
       this.updateAll();
     });
 
     this.currentMonthBtnEl.addEventListener('click', () => {
-      this.selectedMonthKey = getLocalMonthKey();
+      const todayKey = getLocalDateKey();
+      this.selectedDateKey = todayKey;
+      this.selectedMonthKey = todayKey.slice(0, 7);
+      if (this.viewScope === 'day') {
+        this.viewScope = 'today';
+      }
       this.activeCategoryId = null;
       this.updateAll();
     });
@@ -312,8 +502,18 @@ export class ExpenseApp {
         (this.data.theme === 'system' &&
           window.matchMedia('(prefers-color-scheme: dark)').matches);
       this.data.theme = currentlyDark ? 'light' : 'dark';
+      ensureSyncMeta(this.data).settingsUpdatedAt = Date.now();
       saveData(this.data);
       this.applyTheme();
+      this.scheduleCloudSync();
+    });
+
+    this.offlineBadgeEl.addEventListener('click', () => {
+      if (this.syncStatus === 'error' && this.isOnline) {
+        void this.syncWithCloudNow(true);
+      } else {
+        this.openSettingsModal();
+      }
     });
 
     this.root.querySelector('[data-settings-btn]')!.addEventListener('click', () => {
@@ -339,11 +539,19 @@ export class ExpenseApp {
     window.addEventListener('online', () => {
       this.isOnline = true;
       this.renderOfflineStatus();
+      void this.syncWithCloudNow();
     });
 
     window.addEventListener('offline', () => {
       this.isOnline = false;
+      this.syncStatus = 'offline';
       this.renderOfflineStatus();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && this.isOnline) {
+        void this.syncWithCloudNow();
+      }
     });
 
     window.addEventListener('beforeinstallprompt', (e) => {
@@ -398,14 +606,15 @@ export class ExpenseApp {
   }
 
   private getTargetDateForNewExpense(): { dateKey: string; monthKey: string } {
-    const now = new Date();
-    const currentMonthKey = getLocalMonthKey(now);
-    if (this.selectedMonthKey === currentMonthKey) {
-      return { dateKey: getLocalDateKey(now), monthKey: currentMonthKey };
+    if (this.viewScope === 'day' && /^\d{4}-\d{2}-\d{2}$/.test(this.selectedDateKey)) {
+      return {
+        dateKey: this.selectedDateKey,
+        monthKey: this.selectedDateKey.slice(0, 7),
+      };
     }
-    // If user is explicitly browsing another month, log on day 1 of that month or keep today?
-    // Better UX for "Zero-Friction": always log to today and jump back to current month.
-    return { dateKey: getLocalDateKey(now), monthKey: currentMonthKey };
+    const now = new Date();
+    const todayKey = getLocalDateKey(now);
+    return { dateKey: todayKey, monthKey: todayKey.slice(0, 7) };
   }
 
   private commitQuickEntry(): void {
@@ -421,12 +630,15 @@ export class ExpenseApp {
     const cat = getCategory(parsed.categoryId);
     const { dateKey, monthKey } = this.getTargetDateForNewExpense();
     const rawInput = this.quickInputValue.trim();
+    const now = Date.now();
+    const meta = ensureSyncMeta(this.data);
 
     // Learn user's category override for short phrases
     if (this.manualCategoryOverride && parsed.note) {
       const key = extractLearningKey(parsed.note);
       if (key) {
         this.data.customKeywords[key] = this.manualCategoryOverride;
+        meta.keywordUpdatedAt[key] = now;
       }
     }
 
@@ -438,17 +650,21 @@ export class ExpenseApp {
       rawInput,
       dateKey,
       monthKey,
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
     };
 
+    delete meta.deletedExpenses[expense.id];
     this.data.expenses.unshift(expense);
     saveData(this.data);
+    this.scheduleCloudSync();
 
     // Clear input immediately for next entry
     this.quickInputValue = '';
     this.quickInputEl.value = '';
     this.manualCategoryOverride = null;
     this.showQuickCategoryPicker = false;
+    this.selectedDateKey = dateKey;
     this.selectedMonthKey = monthKey;
 
     this.updateAll();
@@ -457,9 +673,17 @@ export class ExpenseApp {
     this.showToast(
       `Đã lưu ${cat.icon} ${formatVnd(expense.amount)} · ${expense.note}`,
       () => {
+        const undoNow = Date.now();
+        const undoMeta = ensureSyncMeta(this.data);
+        undoMeta.deletedExpenses[expense.id] = {
+          ...expense,
+          updatedAt: undoNow,
+          deletedAt: undoNow,
+        };
         this.data.expenses = this.data.expenses.filter((e) => e.id !== expense.id);
         saveData(this.data);
         this.updateAll();
+        this.scheduleCloudSync();
       }
     );
   }
@@ -467,22 +691,62 @@ export class ExpenseApp {
   private renderOfflineStatus(): void {
     const textEl = this.offlineBadgeEl.querySelector('[data-offline-text]');
     if (!textEl) return;
-    if (this.isOnline) {
-      this.offlineBadgeEl.classList.remove('is-offline');
-      textEl.textContent = 'Offline 100%';
-    } else {
+    this.offlineBadgeEl.classList.remove('is-offline', 'is-syncing', 'is-error');
+
+    if (!this.isOnline || this.syncStatus === 'offline') {
       this.offlineBadgeEl.classList.add('is-offline');
-      textEl.textContent = 'Đang ngoại tuyến';
+      textEl.textContent = 'Offline · chờ đồng bộ';
+      return;
     }
+
+    if (this.syncStatus === 'syncing') {
+      this.offlineBadgeEl.classList.add('is-syncing');
+      textEl.textContent = 'Đang đồng bộ D1...';
+      return;
+    }
+
+    if (this.syncStatus === 'error') {
+      this.offlineBadgeEl.classList.add('is-error');
+      textEl.textContent = 'Chưa đồng bộ · chạm thử lại';
+      return;
+    }
+
+    if (this.syncStatus === 'synced') {
+      textEl.textContent = 'Đã đồng bộ D1';
+      return;
+    }
+
+    textEl.textContent = 'Cloudflare D1';
+  }
+
+  private getActivePeriodInfo() {
+    return getPeriodInfo(this.viewScope, this.selectedMonthKey, this.selectedDateKey);
   }
 
   private renderMonthNav(): void {
-    const currentMonthKey = getLocalMonthKey();
-    this.monthLabelEl.textContent = formatMonthLabel(this.selectedMonthKey);
-    if (this.selectedMonthKey === currentMonthKey) {
-      this.currentMonthBtnEl.classList.add('hidden');
+    const info = this.getActivePeriodInfo();
+
+    this.root.querySelectorAll<HTMLButtonElement>('[data-scope]').forEach((btn) => {
+      const isActive = btn.dataset.scope === this.viewScope;
+      btn.classList.toggle('is-active', isActive);
+      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    });
+
+    if (this.viewScope === 'day') {
+      this.monthLabelEl.classList.add('hidden');
+      this.periodDateWrapEl.classList.remove('hidden');
+      this.periodDateInputEl.value = this.selectedDateKey;
     } else {
+      this.monthLabelEl.classList.remove('hidden');
+      this.periodDateWrapEl.classList.add('hidden');
+      this.monthLabelEl.textContent = info.navLabel;
+    }
+
+    if (info.jumpTodayLabel) {
+      this.currentMonthBtnEl.textContent = info.jumpTodayLabel;
       this.currentMonthBtnEl.classList.remove('hidden');
+    } else {
+      this.currentMonthBtnEl.classList.add('hidden');
     }
   }
 
@@ -513,6 +777,10 @@ export class ExpenseApp {
     const assumedNote = parsed.assumedThousands
       ? `<span class="preview-assumed" title="Tự hiểu theo nghìn đồng">(hiểu ×1.000)</span>`
       : '';
+    const customDateNote =
+      this.viewScope === 'day' && this.selectedDateKey !== getLocalDateKey()
+        ? `<span class="preview-date-pill">📅 ${escapeHtml(formatShortDate(this.selectedDateKey))}</span>`
+        : '';
 
     this.previewEl.classList.remove('hidden');
     this.previewEl.innerHTML = `
@@ -521,6 +789,7 @@ export class ExpenseApp {
         ${assumedNote}
         <span class="preview-sep" aria-hidden="true">·</span>
         <span class="preview-note">${escapeHtml(noteDisplay)}</span>
+        ${customDateNote}
         <button
           type="button"
           class="preview-cat-btn"
@@ -625,9 +894,10 @@ export class ExpenseApp {
   }
 
   private renderBudgetCard(): void {
-    const budget = getBudgetForMonth(this.data, this.selectedMonthKey);
+    const { budgetMonthKey } = this.getActivePeriodInfo();
+    const budget = getBudgetForMonth(this.data, budgetMonthKey);
     const summary = calculateBudgetSummary({
-      monthKey: this.selectedMonthKey,
+      monthKey: budgetMonthKey,
       monthlyBudget: budget,
       expenses: this.data.expenses,
     });
@@ -732,15 +1002,24 @@ export class ExpenseApp {
     });
   }
 
-  private getMonthExpenses(): Expense[] {
-    return this.data.expenses.filter((e) => e.monthKey === this.selectedMonthKey);
+  private getPeriodExpenses(): Expense[] {
+    return filterExpensesByPeriod(
+      this.data.expenses,
+      this.viewScope,
+      this.selectedMonthKey,
+      this.selectedDateKey
+    );
   }
 
   private renderChart(): void {
-    const monthExpenses = this.getMonthExpenses();
+    const info = this.getActivePeriodInfo();
+    const periodExpenses = this.getPeriodExpenses();
+    this.chartTitleEl.textContent = info.chartTitle;
     renderDonutChart(this.donutContainerEl, {
-      expenses: monthExpenses,
+      expenses: periodExpenses,
       activeCategoryId: this.activeCategoryId,
+      totalLabel: info.chartCenterLabel,
+      emptyMessage: info.emptyChartMessage,
       onSelectCategory: (catId) => {
         this.activeCategoryId = catId;
         this.renderChart();
@@ -750,10 +1029,16 @@ export class ExpenseApp {
   }
 
   private renderExpenseList(): void {
-    const monthExpenses = this.getMonthExpenses();
+    const info = this.getActivePeriodInfo();
+    const periodExpenses = this.getPeriodExpenses();
+    const periodTotal = periodExpenses.reduce((sum, e) => sum + e.amount, 0);
+    this.listSubtitleEl.textContent =
+      periodExpenses.length > 0
+        ? `${info.navLabel} · ${formatCompactVnd(periodTotal)}`
+        : info.navLabel;
 
     // Show quick search only when there are enough expenses
-    if (monthExpenses.length >= 6 || this.searchQuery.trim()) {
+    if (periodExpenses.length >= 6 || this.searchQuery.trim()) {
       this.searchWrapEl.classList.remove('hidden');
     } else {
       this.searchWrapEl.classList.add('hidden');
@@ -780,7 +1065,7 @@ export class ExpenseApp {
     }
 
     const q = normalizeVietnamese(this.searchQuery);
-    const filtered = monthExpenses
+    const filtered = periodExpenses
       .filter((e) => (this.activeCategoryId ? e.categoryId === this.activeCategoryId : true))
       .filter((e) => {
         if (!q) return true;
@@ -795,8 +1080,8 @@ export class ExpenseApp {
 
     if (filtered.length === 0) {
       const message =
-        monthExpenses.length === 0
-          ? 'Tháng này chưa có giao dịch nào.'
+        periodExpenses.length === 0
+          ? info.emptyListMessage
           : 'Không tìm thấy giao dịch phù hợp bộ lọc.';
       this.listEl.innerHTML = `<p class="list-empty">${message}</p>`;
       return;
@@ -973,13 +1258,18 @@ export class ExpenseApp {
         input.classList.add('shake');
         return;
       }
+      const now = Date.now();
+      const meta = ensureSyncMeta(this.data);
       this.data.monthlyBudgets[this.selectedMonthKey] = parsed.value;
+      meta.budgetUpdatedAt[this.selectedMonthKey] = now;
       if (applyDefaultEl.checked) {
         this.data.defaultMonthlyBudget = parsed.value;
+        meta.settingsUpdatedAt = now;
       }
       saveData(this.data);
       this.closeModal();
       this.renderBudgetCard();
+      this.scheduleCloudSync();
       this.showToast(`Đã đặt ngân sách ${monthLabel}: ${formatVnd(parsed.value)}`);
     });
   }
@@ -1046,15 +1336,30 @@ export class ExpenseApp {
       const removed = { ...expense };
       const idx = this.data.expenses.findIndex((e) => e.id === expense.id);
       if (idx >= 0) {
+        const now = Date.now();
+        const meta = ensureSyncMeta(this.data);
+        meta.deletedExpenses[removed.id] = {
+          ...removed,
+          updatedAt: now,
+          deletedAt: now,
+        };
         this.data.expenses.splice(idx, 1);
         saveData(this.data);
+        this.scheduleCloudSync();
       }
       this.closeModal();
       this.updateAll();
       this.showToast(`Đã xóa ${formatVnd(removed.amount)} · ${removed.note}`, () => {
-        this.data.expenses.splice(Math.min(idx, this.data.expenses.length), 0, removed);
+        const undoNow = Date.now();
+        const meta = ensureSyncMeta(this.data);
+        delete meta.deletedExpenses[removed.id];
+        this.data.expenses.splice(Math.min(idx, this.data.expenses.length), 0, {
+          ...removed,
+          updatedAt: undoNow,
+        });
         saveData(this.data);
         this.updateAll();
+        this.scheduleCloudSync();
       });
     });
 
@@ -1070,6 +1375,7 @@ export class ExpenseApp {
       const target = this.data.expenses.find((item) => item.id === expense.id);
       if (!target) return;
 
+      const now = Date.now();
       const oldCat = target.categoryId;
       const newNote = noteEl.value.trim() || getCategory(selectedCat).shortName;
       const newDate = /^\d{4}-\d{2}-\d{2}$/.test(dateEl.value) ? dateEl.value : target.dateKey;
@@ -1079,16 +1385,21 @@ export class ExpenseApp {
       target.categoryId = selectedCat;
       target.dateKey = newDate;
       target.monthKey = newDate.slice(0, 7);
+      target.updatedAt = now;
 
       // Remember keyword when user manually corrects a category
       if (selectedCat !== oldCat) {
         const key = extractLearningKey(newNote);
-        if (key) this.data.customKeywords[key] = selectedCat;
+        if (key) {
+          this.data.customKeywords[key] = selectedCat;
+          ensureSyncMeta(this.data).keywordUpdatedAt[key] = now;
+        }
       }
 
       saveData(this.data);
       this.closeModal();
       this.updateAll();
+      this.scheduleCloudSync();
       this.showToast('Đã cập nhật giao dịch');
     });
   }
@@ -1096,17 +1407,65 @@ export class ExpenseApp {
   private openSettingsModal(): void {
     const totalCount = this.data.expenses.length;
     const learnedCount = Object.keys(this.data.customKeywords).length;
+    const meta = ensureSyncMeta(this.data);
+    const lastSyncedText = meta.lastSyncedAt
+      ? `Lần cuối: ${formatTime(meta.lastSyncedAt)}`
+      : 'Chưa đồng bộ lần nào';
+    const syncStateLabel = !this.isOnline
+      ? 'Đang ngoại tuyến (tự đồng bộ khi có mạng)'
+      : this.syncStatus === 'syncing'
+        ? 'Đang đồng bộ với Cloudflare D1...'
+        : this.syncStatus === 'synced'
+          ? `Đã đồng bộ Cloudflare D1 · ${lastSyncedText}`
+          : this.syncStatus === 'error'
+            ? 'Không kết nối được D1 · Bấm Đồng bộ ngay để thử lại'
+            : 'Sẵn sàng đồng bộ Cloudflare D1';
+
     const iosTip = isIosStandaloneNeeded()
-      ? `<div class="ios-tip">📱 <strong>Trên iPhone/iPad:</strong> Nhấn nút <em>Chia sẻ</em> → <em>Thêm vào MH chính</em> để mở full-screen trong 1 chạm.</div>`
+      ? `<div class="ios-tip">📱 <strong>Trên iPhone/iPad:</strong> Nhấn nút <em>Chia sẻ</em> → <em>Thêm vào MH chính</em> để mở full-screen trong 1 chạm. Hãy lưu lại <strong>Mã đồng bộ</strong> bên dưới để không bao giờ mất dữ liệu kể cả khi đổi máy hay xóa Safari.</div>`
       : '';
 
     this.openModal(`
       <div class="modal-header">
-        <h3>Dữ liệu & Sao lưu</h3>
+        <h3>Cloud Sync & Dữ liệu</h3>
         <button type="button" class="modal-close" data-close-modal aria-label="Đóng">×</button>
       </div>
       <div class="modal-body">
         ${iosTip}
+
+        <div class="cloud-box">
+          <div class="cloud-box-head">
+            <strong>☁️ Cloudflare D1 Cloud Sync</strong>
+            <span class="cloud-status-text">${escapeHtml(syncStateLabel)}</span>
+          </div>
+
+          <label class="field-label">Mã đồng bộ của bạn (dùng để khôi phục trên iPhone / máy khác)</label>
+          <div class="sync-key-row">
+            <code class="sync-key-code" data-current-sync-key>${escapeHtml(this.syncKey)}</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-sync-key>Sao chép</button>
+          </div>
+
+          <button type="button" class="btn btn-primary btn-block" data-sync-now>
+            🔄 Đồng bộ Cloudflare D1 ngay
+          </button>
+
+          <form class="switch-key-form" data-switch-key-form>
+            <label class="field-label" for="switch-sync-key">Hoặc nhập mã đồng bộ từ thiết bị khác</label>
+            <div class="switch-key-row">
+              <input
+                id="switch-sync-key"
+                class="field-input sync-key-input"
+                type="text"
+                placeholder="VD: CT3S-XXXX-XXXX-XXXX"
+                autocomplete="off"
+                autocapitalize="characters"
+                spellcheck="false"
+              />
+              <button type="submit" class="btn btn-secondary btn-sm">Kết nối</button>
+            </div>
+          </form>
+        </div>
+
         <div class="stats-grid">
           <div class="stat-box">
             <strong>${totalCount}</strong>
@@ -1130,15 +1489,86 @@ export class ExpenseApp {
           </button>
           <input type="file" accept="application/json,.json" class="hidden" data-import-file />
           <button type="button" class="btn btn-danger-outline btn-block" data-clear-all>
-            🗑️ Xóa toàn bộ dữ liệu trên máy
+            🗑️ Xóa toàn bộ dữ liệu (máy + D1)
           </button>
         </div>
 
         <p class="settings-note">
-          Mọi dữ liệu chỉ nằm trên thiết bị của bạn (localStorage + IndexedDB), không gửi lên máy chủ nào.
+          Dữ liệu lưu tức thì trên thiết bị (localStorage + IndexedDB) và tự đồng bộ lên Cloudflare D1 (APAC) qua mã đồng bộ riêng của bạn.
         </p>
       </div>
     `);
+
+    this.modalHostEl.querySelector('[data-copy-sync-key]')!.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(this.syncKey);
+        this.showToast('Đã sao chép Mã đồng bộ — hãy cất vào Ghi chú / iCloud!');
+      } catch {
+        this.showToast(`Mã đồng bộ: ${this.syncKey}`);
+      }
+    });
+
+    this.modalHostEl.querySelector('[data-sync-now]')!.addEventListener('click', async () => {
+      const ok = await this.syncWithCloudNow(true);
+      if (ok) {
+        this.openSettingsModal();
+      } else {
+        this.showToast(
+          this.isOnline
+            ? 'Không thể đồng bộ lúc này, vui lòng thử lại.'
+            : 'Thiết bị đang ngoại tuyến.'
+        );
+      }
+    });
+
+    const switchForm = this.modalHostEl.querySelector<HTMLFormElement>('[data-switch-key-form]')!;
+    const switchInput = this.modalHostEl.querySelector<HTMLInputElement>('#switch-sync-key')!;
+    switchForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const candidate = normalizeSyncKey(switchInput.value);
+      if (!isValidSyncKey(candidate)) {
+        switchInput.focus();
+        switchInput.classList.add('shake');
+        this.showToast('Mã đồng bộ cần tối thiểu 6 ký tự');
+        return;
+      }
+      if (candidate === this.syncKey) {
+        await this.syncWithCloudNow(true);
+        this.openSettingsModal();
+        return;
+      }
+
+      const previousKey = this.syncKey;
+      const shouldMergeLocal =
+        this.data.expenses.length > 0 &&
+        window.confirm(
+          `Máy hiện có ${this.data.expenses.length} giao dịch. Nhấn OK để gộp vào mã mới, hoặc Hủy để chỉ tải dữ liệu từ mã mới.`
+        );
+
+      this.syncKey = persistSyncKey(candidate);
+      try {
+        if (shouldMergeLocal) {
+          const ok = await this.syncWithCloudNow();
+          if (!ok) throw new Error('SYNC_FAILED');
+        } else {
+          this.syncStatus = 'syncing';
+          this.renderOfflineStatus();
+          const pulled = await pullFreshWorkspace(this.syncKey);
+          this.data = pulled;
+          saveData(this.data);
+          this.syncStatus = 'synced';
+          this.applyTheme();
+          this.updateAll();
+        }
+        this.closeModal();
+        this.showToast(`Đã kết nối Cloudflare D1 · ${this.data.expenses.length} giao dịch`);
+      } catch {
+        this.syncKey = persistSyncKey(previousKey);
+        this.syncStatus = this.isOnline ? 'error' : 'offline';
+        this.renderOfflineStatus();
+        this.showToast('Không thể kết nối mã đồng bộ lúc này');
+      }
+    });
 
     this.modalHostEl.querySelector('[data-export-json]')!.addEventListener('click', () => {
       const json = exportBackupJson(this.data);
@@ -1173,14 +1603,19 @@ export class ExpenseApp {
         this.applyTheme();
         this.closeModal();
         this.updateAll();
+        this.scheduleCloudSync();
         this.showToast(`Đã khôi phục ${imported.expenses.length} giao dịch`);
       } catch {
         this.showToast('File sao lưu không hợp lệ hoặc bị lỗi');
       }
     });
 
-    this.modalHostEl.querySelector('[data-clear-all]')!.addEventListener('click', () => {
-      if (!window.confirm('Bạn chắc chắn muốn xóa toàn bộ dữ liệu chi tiêu trên thiết bị này?')) {
+    this.modalHostEl.querySelector('[data-clear-all]')!.addEventListener('click', async () => {
+      if (
+        !window.confirm(
+          'Bạn chắc chắn muốn xóa toàn bộ dữ liệu chi tiêu trên thiết bị này và trên Cloudflare D1?'
+        )
+      ) {
         return;
       }
       this.data = createDefaultData();
@@ -1188,6 +1623,16 @@ export class ExpenseApp {
       saveData(this.data);
       this.closeModal();
       this.updateAll();
+      if (this.isOnline) {
+        try {
+          await resetCloudWorkspace(this.syncKey);
+          this.syncStatus = 'synced';
+          this.renderOfflineStatus();
+        } catch {
+          this.syncStatus = 'error';
+          this.renderOfflineStatus();
+        }
+      }
       this.showToast('Đã xóa toàn bộ dữ liệu');
     });
   }
